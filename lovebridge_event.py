@@ -801,6 +801,7 @@ def build_lin(
 
     else:
         lines.append(f"vg|{event_str},{segment},{sc},{first_board},{last_board}|")
+        lines.append("rs||")
         lines.append("pg||")
 
         for play in plays:
