@@ -77,6 +77,8 @@ class BoardPlay(TypedDict):
     raw_score_ns:   int | None
     net_score_ns:   int | None              # IMPs or MPs (from END_GAME uval)
     unit_str:       str                     # "IMP", "MP", …
+    lead:           str                     # opening lead card, e.g. "HJ" (empty if no play)
+    play_seq:       str                     # all played cards, "_"-joined
 
 # ---------------------------------------------------------------------------
 # URL parsing
@@ -150,9 +152,13 @@ def _parse_board_play(
     table_id:     str,
 ) -> BoardPlay:
     """Build a BoardPlay from a raw event stream + board-detail dict."""
-    full     = next((e["payload"] for e in events if e["tt"] == "FULL"),        {})
-    end_game = next((e["payload"] for e in events if e["tt"] == "END_GAME"),    {})
-    end_auc  = next((e["payload"] for e in events if e["tt"] == "END_AUCTION"), {})
+    _key_payloads: dict[str, dict] = {}
+    for _e in events:
+        if _e["tt"] in ("FULL", "END_GAME", "END_AUCTION"):
+            _key_payloads[_e["tt"]] = _e["payload"]
+    full     = _key_payloads.get("FULL", {})
+    end_game = _key_payloads.get("END_GAME", {})
+    end_auc  = _key_payloads.get("END_AUCTION", {})
 
     # Team/pair names from FULL are authoritative (override caller-supplied values).
     # TEAM events carry names in tmDto.hteam/vteam; PAIR events use pairs/regs.
@@ -243,6 +249,8 @@ def _parse_board_play(
         raw_score_ns   = end_game.get("value"),
         net_score_ns   = end_game.get("uval"),
         unit_str       = (end_game.get("unit") or "").strip(),
+        lead           = _lead_csv(events),
+        play_seq       = _play_csv(events),
     )
 
 # ---------------------------------------------------------------------------
@@ -262,14 +270,16 @@ def fetch_all_team_plays(
     reg_ids = list(reg_names.keys())
     board_numbers = [b["boardNumber"] for b in boards if b.get("boardNumber") is not None]
 
-    # Fetch board details (dealer/vulnerability/hands) — sequential, one per board
-    board_meta: dict[int, dict] = {}
-    for bn in board_numbers:
+    # Fetch board details in parallel
+    def _safe_fetch_board(bn: int) -> tuple[int, dict]:
         try:
-            board_meta[bn] = fetch_board(http, mini_session_id, bn)
+            return bn, fetch_board(http, mini_session_id, bn)
         except Exception as exc:
             print(f"  Warning: board {bn} detail failed: {exc}", file=sys.stderr)
-            board_meta[bn] = {}
+            return bn, {}
+
+    with ThreadPoolExecutor(max_workers=workers) as board_pool:
+        board_meta: dict[int, dict] = dict(board_pool.map(_safe_fetch_board, board_numbers))
 
     # Build task list
     tasks: list[tuple[int, int]] = [
@@ -355,19 +365,22 @@ def fetch_all_pair_plays(
     """Fetch pair-frequencies then per-table watch data for a PAIR event."""
     board_numbers = [b["boardNumber"] for b in boards if b.get("boardNumber") is not None]
 
-    # Fetch board details
-    board_meta: dict[int, dict] = {}
-    for bn in board_numbers:
+    # Fetch board details and pair-frequencies concurrently
+    def _safe_fetch_board(bn: int) -> tuple[int, dict]:
         try:
-            board_meta[bn] = fetch_board(http, mini_session_id, bn)
+            return bn, fetch_board(http, mini_session_id, bn)
         except Exception as exc:
             print(f"  Warning: board {bn} detail failed: {exc}", file=sys.stderr)
-            board_meta[bn] = {}
+            return bn, {}
 
-    # Fetch pair-frequencies for all boards
-    board_freqs: dict[int, list[dict]] = {}
-    for bn in board_numbers:
-        board_freqs[bn] = fetch_pair_frequencies(http, mini_session_id, bn)
+    def _fetch_freqs(bn: int) -> tuple[int, list[dict]]:
+        return bn, fetch_pair_frequencies(http, mini_session_id, bn)
+
+    with ThreadPoolExecutor(max_workers=workers) as prep_pool:
+        board_futs = [prep_pool.submit(_safe_fetch_board, bn) for bn in board_numbers]
+        freq_futs  = [prep_pool.submit(_fetch_freqs, bn)      for bn in board_numbers]
+        board_meta:  dict[int, dict]       = dict(f.result() for f in board_futs)
+        board_freqs: dict[int, list[dict]] = dict(f.result() for f in freq_futs)
 
     # Build task list: (ns_id, ew_id, board_number, table_index)
     tasks: list[tuple[int, int | None, int, int]] = []
@@ -594,6 +607,7 @@ def build_csv_rows(
     plays:        list[BoardPlay],
     session:      dict,
     lin_filepath: str,
+    match_groups: list[tuple[str, str, list[BoardPlay]]] | None = None,
 ) -> list[dict]:
     is_team    = session.get("type") == "TEAM"
     tournament = session.get("tournamentName", "")
@@ -609,7 +623,8 @@ def build_csv_rows(
     match_name_map: dict[tuple[int, int], str] = {}
     global_match_name = _make_match_name(session, "", "")
     if is_team:
-        for t1, t2, group in _group_plays_by_match(plays):
+        groups = match_groups if match_groups is not None else _group_plays_by_match(plays)
+        for t1, t2, group in groups:
             mn = _make_match_name(session, t1, t2)
             for p in group:
                 match_name_map[_match_key(p)] = mn
@@ -646,13 +661,13 @@ def build_csv_rows(
             "East":          play["players"].get("E", ""),
             "South":         play["players"].get("S", ""),
             "West":          play["players"].get("W", ""),
-            "Lead":          _lead_csv(play["events"]),
+            "Lead":          play["lead"],
             "Contract":      contract_str,
             "Declarer":      dec_dir,
             "TricksMade":    tricks_made,
             "RawScoreNS":    play["raw_score_ns"] if play["raw_score_ns"] is not None else "",
             "Auction":       _auction_to_csv(play["bg"]),
-            "Play":          _play_csv(play["events"]),
+            "Play":          play["play_seq"],
             "BiddingMD":     _bidding_md(play["bg"]),
             "Commentary":    "",
             "NSScore":       ns if ns is not None else "",
@@ -728,7 +743,11 @@ def _board_lin_block(play: BoardPlay, include_pn: bool = False) -> str:
     return "".join(parts)
 
 
-def build_lin(plays: list[BoardPlay], session: dict) -> str:
+def build_lin(
+    plays:        list[BoardPlay],
+    session:      dict,
+    match_groups: list[tuple[str, str, list[BoardPlay]]] | None = None,
+) -> str:
     is_team    = session.get("type") == "TEAM"
     tournament = session.get("tournamentName", "")
     event_name = session.get("eventName", "")
@@ -744,7 +763,8 @@ def build_lin(plays: list[BoardPlay], session: dict) -> str:
 
     if is_team:
         # One vg|/rs|/pn| header block per match, followed by that match's boards
-        for team1, team2, match_plays in _group_plays_by_match(plays):
+        groups = match_groups if match_groups is not None else _group_plays_by_match(plays)
+        for team1, team2, match_plays in groups:
             match_bns = sorted(set(p["board_number"] for p in match_plays))
             fb = match_bns[0] if match_bns else first_board
             lb = match_bns[-1] if match_bns else last_board
@@ -793,7 +813,11 @@ def build_lin(plays: list[BoardPlay], session: dict) -> str:
 # PBN builder
 # ---------------------------------------------------------------------------
 
-def build_pbn(plays: list[BoardPlay], session: dict) -> str:
+def build_pbn(
+    plays:        list[BoardPlay],
+    session:      dict,
+    match_groups: list[tuple[str, str, list[BoardPlay]]] | None = None,
+) -> str:
     is_team    = session.get("type") == "TEAM"
     tournament = session.get("tournamentName", "")
     event_name = session.get("eventName", "")
@@ -809,8 +833,8 @@ def build_pbn(plays: list[BoardPlay], session: dict) -> str:
     records: list[str] = []
     first_overall = True
 
-    match_groups = _group_plays_by_match(plays) if is_team else [("", "", plays)]
-    for home_team, visit_team, match_plays in match_groups:
+    _groups = (match_groups if match_groups is not None else _group_plays_by_match(plays)) if is_team else [("", "", plays)]
+    for home_team, visit_team, match_plays in _groups:
         first_in_match = True
 
         for play in sorted(match_plays, key=lambda p: (p["board_number"], p["table_id"])):
@@ -1081,17 +1105,21 @@ def _export_session(
     lin_path = base + ".lin"
     pbn_path = base + ".pbn"
 
+    # Compute match groups once — shared by CSV, LIN, and PBN builders
+    is_team = session.get("type") == "TEAM"
+    match_groups = _group_plays_by_match(plays) if is_team else None
+
     # Build CSV rows (caller decides where to write them)
-    csv_rows = build_csv_rows(plays, session, lin_path)
+    csv_rows = build_csv_rows(plays, session, lin_path, match_groups=match_groups)
 
     # Write LIN and PBN
     print("\nWriting LIN/PBN …", file=sys.stderr)
-    lin_text = build_lin(plays, session)
+    lin_text = build_lin(plays, session, match_groups=match_groups)
     with open(lin_path, "w", encoding="utf-8") as f:
         f.write(lin_text)
     print(f"  LIN : {lin_path!r}", file=sys.stderr)
 
-    pbn_text = build_pbn(plays, session)
+    pbn_text = build_pbn(plays, session, match_groups=match_groups)
     with open(pbn_path, "w", encoding="utf-8") as f:
         f.write(pbn_text)
     print(f"  PBN : {pbn_path!r}", file=sys.stderr)
@@ -1141,29 +1169,41 @@ def export_all(args: argparse.Namespace) -> None:
     done = skipped = errors = 0
     total = len(all_sessions)
 
+    # Apply --skip-existing filter up-front; remaining sessions go to the pool
+    sessions_to_run: list[tuple[int, dict]] = []
     for idx, session in enumerate(all_sessions, 1):
         mid = session.get("miniSessionId", "")
         if not mid:
             continue
-
         out_base = os.path.join("output", mid)
-
         if args.skip_existing and os.path.exists(out_base + ".lin"):
             skipped += 1
-            print(
-                f"[{idx:>4}/{total}] SKIP  {mid}  (already exported)",
-                file=sys.stderr,
-            )
+            print(f"[{idx:>4}/{total}] SKIP  {mid}", file=sys.stderr)
             continue
+        sessions_to_run.append((idx, session))
 
+    session_workers = getattr(args, "session_workers", 1)
+
+    def _run_session(idx_session: tuple[int, dict]) -> tuple[str, list[dict]]:
+        idx, session = idx_session
+        mid = session["miniSessionId"]
+        out_base = os.path.join("output", mid)
         print(f"\n[{idx:>4}/{total}] {mid}", file=sys.stderr)
-        try:
-            rows = _export_session(http, mid, session, args, output_base=out_base)
-            all_rows.extend(rows)
-            done += 1
-        except Exception as exc:
-            errors += 1
-            print(f"  ERROR: {exc}", file=sys.stderr)
+        rows = _export_session(http, mid, session, args, output_base=out_base)
+        return mid, rows
+
+    with ThreadPoolExecutor(max_workers=session_workers) as session_pool:
+        futures = {session_pool.submit(_run_session, t): t for t in sessions_to_run}
+        for future in as_completed(futures):
+            _, session = futures[future]
+            mid = session.get("miniSessionId", "")
+            try:
+                _, rows = future.result()
+                all_rows.extend(rows)
+                done += 1
+            except Exception as exc:
+                errors += 1
+                print(f"  ERROR {mid}: {exc}", file=sys.stderr)
 
     print(f"\nWriting combined CSV …", file=sys.stderr)
     write_csv(all_rows, csv_path)
@@ -1223,9 +1263,15 @@ def parse_args() -> argparse.Namespace:
         help="Fetch metadata only; write EventName/MatchName without downloading plays",
     )
     p.add_argument(
+        "--session-workers", "-W",
+        type=int, default=1, metavar="N",
+        help="(--all only) Sessions to export concurrently (default: 1). "
+             "Each session still uses --workers internally.",
+    )
+    p.add_argument(
         "--workers", "-w",
         type=int, default=5, metavar="N",
-        help="Parallel HTTP workers (default: 5)",
+        help="Parallel HTTP workers per session (default: 5)",
     )
     p.add_argument(
         "--delay", "-d",

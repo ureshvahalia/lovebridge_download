@@ -375,9 +375,17 @@ def crawl(args: argparse.Namespace) -> None:
         if session.get("type") == "TEAM" and boards and reg_names:
             first_bn = min((b["boardNumber"] for b in boards if b.get("boardNumber")), default=None)
             if first_bn is not None:
+                reg_id_list = sorted(reg_names.keys())
+
+                def _probe_watch(try_reg_id: int) -> tuple[int, list[dict]]:
+                    return try_reg_id, fetch_watch(http, mid, try_reg_id, first_bn)
+
+                probe_workers = min(len(reg_id_list), args.workers)
+                with ThreadPoolExecutor(max_workers=probe_workers) as probe_pool:
+                    probe_results = list(probe_pool.map(_probe_watch, reg_id_list))
+
                 seen_pairs: set[tuple[int, int]] = set()
-                for try_reg_id in sorted(reg_names.keys()):
-                    events   = fetch_watch(http, mid, try_reg_id, first_bn)
+                for try_reg_id, events in probe_results:
                     full_evt = next((e["payload"] for e in events if e["tt"] == "FULL"), {})
                     tm       = full_evt.get("tmDto", {})
                     hteam    = tm.get("hteam", {})
@@ -388,7 +396,6 @@ def crawl(args: argparse.Namespace) -> None:
                         pair_key = (min(h_id, v_id), max(h_id, v_id))
                         if pair_key not in seen_pairs:
                             seen_pairs.add(pair_key)
-                            # try_reg_id is the NS team; the other is EW
                             ns_id = h_id if h_id == try_reg_id else v_id
                             ew_id = v_id if h_id == try_reg_id else h_id
                             matches.append({
