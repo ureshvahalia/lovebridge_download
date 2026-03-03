@@ -1,0 +1,17 @@
+# Claude Code memory (not source)
+.claude/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Generated output data
+output/
+*.csv
+*.jsonl
+
+# Generated board output files
+*.lin
+*.pbn
+*.txt

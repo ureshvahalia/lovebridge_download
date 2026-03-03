@@ -1,0 +1,112 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Crawl (default — all sessions, CSV)",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/lovebridge_crawl.py",
+            "args": [
+                "--output", "lovebridge_deals.csv"
+            ],
+            "console": "integratedTerminal",
+            "justMyCode": true
+        },
+        {
+            "name": "Crawl (quick test — 5 sessions)",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/lovebridge_crawl.py",
+            "args": [
+                "--limit", "5", "--workers", "1",
+                "--output", "lovebridge_deals_test.csv"
+            ],
+            "console": "integratedTerminal",
+            "justMyCode": true
+        },
+        {
+            "name": "Crawl (per-table — all sessions, with replay URLs)",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/lovebridge_crawl.py",
+            "args": [
+                "--per-table",
+                "--output", "lovebridge_deals_by_table.csv"
+            ],
+            "console": "integratedTerminal",
+            "justMyCode": true
+        },
+        {
+            "name": "Crawl (per-table test — 5 sessions)",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/lovebridge_crawl.py",
+            "args": [
+                "--limit", "5",
+                "--per-table",
+                "--output", "lovebridge_deals_by_table_test.csv"
+            ],
+            "console": "integratedTerminal",
+            "justMyCode": true
+        },
+        {
+            "name": "Event — dry run (names only, session URL)",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/lovebridge_event.py",
+            "args": [
+                "https://vugraph.lovebridge.com/screen/mbsz_2327213_1_1",
+                "--dry-run"
+            ],
+            "console": "integratedTerminal",
+            "justMyCode": true
+        },
+        {
+            "name": "Event — export session (session URL → CSV + LIN + PBN)",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/lovebridge_event.py",
+            "args": [
+                "https://vugraph.lovebridge.com/screen/mbsz_2327213_1_1"
+            ],
+            "console": "integratedTerminal",
+            "justMyCode": true
+        },
+        {
+            "name": "Event — full export test (10 sessions → output/)",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/lovebridge_event.py",
+            "args": [
+                "--all", "--limit", "10", "--workers", "1",
+                "--output", "lovebridge_full_test.csv"
+            ],
+            "console": "integratedTerminal",
+            "justMyCode": true
+        },
+        {
+            "name": "Event — full export all sessions (resume-safe)",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/lovebridge_event.py",
+            "args": [
+                "--all", "--skip-existing",
+                "--output", "lovebridge_full.csv"
+            ],
+            "console": "integratedTerminal",
+            "justMyCode": true
+        },
+        {
+            "name": "Board — extract single replay (TXT + PBN + LIN)",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/lovebridge_board.py",
+            "args": [
+                "https://vugraph.lovebridge.com/screen/hkcba/132898?screen=replay&ns=132826&board=1&round=1",
+                "--output", "board_replay.txt"
+            ],
+            "console": "integratedTerminal",
+            "justMyCode": true
+        }
+    ]
+}
