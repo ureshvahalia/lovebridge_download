@@ -800,8 +800,9 @@ def build_lin(
                 lines.append(f"\nqx|{play['table_id']}{play['board_number']}|{block}")
 
     else:
+        rs_parts = [_rs_code(p) for p in plays]
         lines.append(f"vg|{event_str},{segment},{sc},{first_board},{last_board}|")
-        lines.append("rs||")
+        lines.append(f"rs|{','.join(rs_parts)}|")
         lines.append("pg||")
 
         for play in plays:
