@@ -39,6 +39,7 @@ VUL_DISPLAY  = {
     "NORTH_SOUTH": "N-S",
     "EAST_WEST":   "E-W",
     "BOTH":        "Both",
+    "ALL":         "Both",
 }
 CLOCKWISE = {"N": "E", "E": "S", "S": "W", "W": "N"}
 
@@ -109,6 +110,17 @@ def fetch_pair_frequencies(http: requests.Session, mini_session_id: str, board_n
     data = get_json(http, f"{BASE_URL}/api/archive/pair-frequencies/{mini_session_id}/{board_number}")
     return data if isinstance(data, list) else []
 
+def fetch_team_frequencies(http: requests.Session, mini_session_id: str, board_number: int) -> list[dict]:
+    """Per-match results for TEAM sessions (open + closed room per entry).
+
+    Each entry's openResult/closedResult includes a 'lead' field even when
+    replay=False (i.e. the full card-by-card play was not recorded).
+    HOME reg plays NS in the open room; VISITING reg plays NS in the closed room.
+    Returns [] for PAIR sessions.
+    """
+    data = get_json(http, f"{BASE_URL}/api/archive/team-frequencies/{mini_session_id}/{board_number}")
+    return data if isinstance(data, list) else []
+
 # ---------------------------------------------------------------------------
 # Card / bid formatting
 # ---------------------------------------------------------------------------
@@ -125,12 +137,58 @@ def card_display(suit: str, rank: int) -> str:
 
 def parse_bid(bv: str) -> str:
     """Convert internal bid code to display string. e.g. 'S4' → '4♠', 'P' → 'Pass'."""
-    if bv == "P":  return "Pass"
-    if bv == "X":  return "Dbl"
-    if bv == "R":  return "Rdbl"
+    if bv == "P":           return "Pass"
+    if bv in ("X", "D"):   return "Dbl"   # API uses "D" for Double
+    if bv == "R":           return "Rdbl"
     suit  = bv[0]   # S/H/D/C/N
     level = bv[1:]
     return level + SUIT_SYMBOL[suit]
+
+def _get_doubled(bg: list[dict]) -> str:
+    """Derive doubled status from auction bids: '' / 'X' / 'XX'."""
+    status = ""
+    for call in bg:
+        bv = call.get("bv", "")
+        if bv == "P":
+            continue
+        elif bv in ("X", "D"):   # API uses "D" for Double
+            status = "X"
+        elif bv == "R":
+            status = "XX"
+        else:
+            status = ""          # any level bid resets
+    return status
+
+def _derive_contract_from_bg(bg: list[dict]) -> tuple[str, str, str, bool]:
+    """
+    Derive (level, suit, declarer_dir, passed_out) from the raw auction bid list.
+    passed_out=True when no level bid was found (all four players passed).
+    Declarer = first player of the declaring side to have bid the trump suit.
+    """
+    final_bid = None
+    for call in bg:
+        bv = call.get("bv", "")
+        if bv not in ("P", "X", "D", "R") and len(bv) >= 2:
+            final_bid = call
+
+    if final_bid is None:
+        return "", "", "", True   # passed out
+
+    suit      = final_bid["bv"][0]    # S/H/D/C/N
+    level     = final_bid["bv"][1:]
+    final_dir = final_bid["d"]
+    declaring_side = {"N", "S"} if final_dir in ("N", "S") else {"E", "W"}
+
+    # Declarer = first player of the declaring side to have bid the trump suit
+    declarer = ""
+    for call in bg:
+        bv = call.get("bv", "")
+        d  = call.get("d", "")
+        if d in declaring_side and len(bv) >= 2 and bv[0] == suit:
+            declarer = d
+            break
+
+    return level, suit, declarer or final_dir, False
 
 def format_suit_holding(holding: str, suit: str) -> str:
     """Format one suit's holding: '♠ KJ942' or '♠ -' if void."""
@@ -235,7 +293,9 @@ def format_auction(bg: list[dict], dealer: str) -> list[str]:
 def format_play(events: list[dict]) -> tuple[list[str], int, int]:
     """
     Build trick-by-trick play from PLAY_CARD / END_TRICK / CLAIM events.
-    Returns formatted lines.
+    Falls back to the 'tr' array in the FULL event when no PLAY_CARD events
+    are present (e.g. replay=False tables in closed/recent sessions).
+    Returns (lines, ns_tricks, ew_tricks).
     """
     lines        = []
     trick_num    = 0
@@ -244,63 +304,102 @@ def format_play(events: list[dict]) -> tuple[list[str], int, int]:
     ns_tricks    = 0
     ew_tricks    = 0
 
-    for evt in events:
-        tt = evt["tt"]
-        p  = evt.get("payload", {})
+    has_play_cards = any(e["tt"] == "PLAY_CARD" for e in events)
 
-        if tt == "PLAY_CARD":
-            card_code = p["c"]
-            d, suit, rank = parse_card(card_code)
-            if not pending:
-                leader = d
-            pending.append((d, suit, rank))
-        elif tt == "END_TRICK":
-            trick_num += 1
-            winner = p["wd"]
-            ordered = []
-            assert leader is not None  # END_TRICK always follows ≥1 PLAY_CARD
-            cur_dir = leader
-            for _ in range(4):
-                card = next((c for c in pending if c[0] == cur_dir), None)
-                if card:
-                    ordered.append(card_display(card[1], card[2]))
-                cur_dir = CLOCKWISE[cur_dir]
+    if has_play_cards:
+        for evt in events:
+            tt = evt["tt"]
+            p  = evt.get("payload", {})
 
-            if winner in ("N", "S"):
-                ns_tricks += 1
-            else:
-                ew_tricks += 1
-
-            cards_str = "  ".join(f"{c:<4}" for c in ordered)
-            lines.append(
-                f"  Trick {trick_num:>2} ({leader}): {cards_str}  → {DIR_NAME[winner]}"
-            )
-            pending = []
-            leader  = winner
-
-        elif tt == "CLAIM":
-            claim_tricks = p.get("tcount")
-            claimer      = p.get("dir")
-            expl         = p.get("expl", "")
-            if pending:
+            if tt == "PLAY_CARD":
+                card_code = p["c"]
+                d, suit, rank = parse_card(card_code)
+                if not pending:
+                    leader = d
+                pending.append((d, suit, rank))
+            elif tt == "END_TRICK":
                 trick_num += 1
+                winner = p["wd"]
                 ordered = []
-                assert leader is not None  # pending is non-empty, so ≥1 PLAY_CARD preceded this
+                assert leader is not None  # END_TRICK always follows ≥1 PLAY_CARD
                 cur_dir = leader
                 for _ in range(4):
                     card = next((c for c in pending if c[0] == cur_dir), None)
                     if card:
                         ordered.append(card_display(card[1], card[2]))
                     cur_dir = CLOCKWISE[cur_dir]
+
+                if winner in ("N", "S"):
+                    ns_tricks += 1
+                else:
+                    ew_tricks += 1
+
                 cards_str = "  ".join(f"{c:<4}" for c in ordered)
                 lines.append(
-                    f"  Trick {trick_num:>2} ({leader}): {cards_str}  [incomplete — claim by {DIR_NAME[claimer]}]"
+                    f"  Trick {trick_num:>2} ({leader}): {cards_str}  → {DIR_NAME[winner]}"
                 )
                 pending = []
-            claim_msg = f"  Claim by {DIR_NAME[claimer]}: {claim_tricks} total tricks for NS"
-            if expl:
-                claim_msg += f" ({expl})"
-            lines.append(claim_msg)
+                leader  = winner
+
+            elif tt == "CLAIM":
+                claim_tricks = p.get("tcount")
+                claimer      = p.get("dir")
+                expl         = p.get("expl", "")
+                if pending:
+                    trick_num += 1
+                    ordered = []
+                    assert leader is not None
+                    cur_dir = leader
+                    for _ in range(4):
+                        card = next((c for c in pending if c[0] == cur_dir), None)
+                        if card:
+                            ordered.append(card_display(card[1], card[2]))
+                        cur_dir = CLOCKWISE[cur_dir]
+                    cards_str = "  ".join(f"{c:<4}" for c in ordered)
+                    lines.append(
+                        f"  Trick {trick_num:>2} ({leader}): {cards_str}  [incomplete — claim by {DIR_NAME[claimer]}]"
+                    )
+                    pending = []
+                claim_msg = f"  Claim by {DIR_NAME[claimer]}: {claim_tricks} total tricks for NS"
+                if expl:
+                    claim_msg += f" ({expl})"
+                lines.append(claim_msg)
+    else:
+        # Fallback: parse tr from FULL event
+        full_payload = next((e["payload"] for e in events if e["tt"] == "FULL"), {})
+        for trick_str in (full_payload.get("tr") or []):
+            parts = trick_str.split(",")
+            if len(parts) < 2:
+                continue
+            trick_num  += 1
+            trick_leader = parts[0]
+            is_complete  = len(parts[-1]) == 1
+            card_parts   = parts[1:-1] if is_complete else parts[1:]
+            winner       = parts[-1] if is_complete else None
+            ordered = []
+            cur_dir = trick_leader
+            for _ in range(4):
+                code = next((c for c in card_parts if c.startswith(cur_dir)), None)
+                if code:
+                    try:
+                        _, suit, rank = parse_card(code)
+                        ordered.append(card_display(suit, rank))
+                    except Exception:
+                        pass
+                cur_dir = CLOCKWISE[cur_dir]
+            cards_str = "  ".join(f"{c:<4}" for c in ordered)
+            if winner:
+                if winner in ("N", "S"):
+                    ns_tricks += 1
+                else:
+                    ew_tricks += 1
+                lines.append(
+                    f"  Trick {trick_num:>2} ({trick_leader}): {cards_str}  → {DIR_NAME[winner]}"
+                )
+            else:
+                lines.append(
+                    f"  Trick {trick_num:>2} ({trick_leader}): {cards_str}  [incomplete]"
+                )
 
     return lines, ns_tricks, ew_tricks
 
@@ -368,6 +467,8 @@ def format_freq_table(freqs: list[dict], ns_id: int, reg_names: dict[int, str]) 
 def extract_tricks(events: list[dict]) -> tuple[list[dict], dict | None]:
     """
     Parse PLAY_CARD / END_TRICK / CLAIM events into structured trick records.
+    Falls back to the 'tr' array embedded in the FULL event when no PLAY_CARD
+    events are present (e.g. replay=False tables in recent/closed sessions).
 
     Returns:
       tricks – list of {leader, cards: {dir: (suit, rank)}, winner (None if incomplete)}
@@ -411,6 +512,31 @@ def extract_tricks(events: list[dict]) -> tuple[list[dict], dict | None]:
                     "winner": None,   # incomplete trick
                 })
             pending_cards = {}
+
+    # Fallback: if no PLAY_CARD/END_TRICK events were found, parse the 'tr'
+    # trick sequence embedded in the FULL event payload.  Each entry has the
+    # form '{leader},{dir}{suit}{rank},…,{winner}' (complete trick) or
+    # '{leader},{dir}{suit}{rank},…' with no trailing 1-char winner (incomplete).
+    if not tricks:
+        full_payload = next(
+            (e["payload"] for e in events if e["tt"] == "FULL"), {}
+        )
+        for trick_str in (full_payload.get("tr") or []):
+            parts = trick_str.split(",")
+            if len(parts) < 2:
+                continue
+            trick_leader = parts[0]
+            is_complete  = len(parts[-1]) == 1   # last element is a direction char
+            card_parts   = parts[1:-1] if is_complete else parts[1:]
+            winner       = parts[-1] if is_complete else None
+            cards: dict[str, tuple[str, int]] = {}
+            for code in card_parts:
+                try:
+                    d, suit, rank = parse_card(code)
+                    cards[d] = (suit, rank)
+                except Exception:
+                    pass
+            tricks.append({"leader": trick_leader, "cards": cards, "winner": winner})
 
     return tricks, claim
 
@@ -467,15 +593,50 @@ def fetch_board_data(url: str, http: requests.Session) -> dict:
     optimum       = board_data.get("optimumScores", {})
 
     if end_auc:
-        contract_suit  = end_auc.get("suit", "")
-        contract_level = end_auc.get("level", "")
-        declarer_dir   = end_auc.get("dec", "")
-        passed_out     = end_auc.get("pass", "f") == "t"
+        contract_suit   = end_auc.get("suit", "")
+        contract_level  = end_auc.get("level", "")
+        declarer_dir    = end_auc.get("dec", "")
+        passed_out      = end_auc.get("pass", "f") == "t"
+        contract_mod    = end_auc.get("mod", "")   # "D"=doubled, "R"=redoubled, ""=undoubled
     else:
-        contract_suit = contract_level = declarer_dir = ""
+        contract_suit = contract_level = declarer_dir = contract_mod = ""
         passed_out = False
 
-    ns_tricks = end_game.get("trick")
+    # Cross-validate: full contract from END_AUCTION vs. derived from bg auction
+    if end_auc:
+        bg_level, bg_suit, bg_dec, bg_passed = _derive_contract_from_bg(bg)
+        _MOD_TO_DBL = {"D": "X", "R": "XX"}
+        mismatches = []
+        if passed_out:
+            if not bg_passed:
+                mismatches.append(
+                    f"passed_out: END_AUCTION says yes but bg has contract {bg_level}{bg_suit}"
+                )
+        elif bg_passed:
+            mismatches.append(
+                f"passed_out: bg says yes but END_AUCTION has {contract_level}{contract_suit} by {declarer_dir}"
+            )
+        else:
+            if str(contract_level) != bg_level:
+                mismatches.append(f"level: END_AUCTION={contract_level!r} bg={bg_level!r}")
+            if contract_suit != bg_suit:
+                mismatches.append(f"suit: END_AUCTION={contract_suit!r} bg={bg_suit!r}")
+            if declarer_dir != bg_dec:
+                mismatches.append(f"declarer: END_AUCTION={declarer_dir!r} bg={bg_dec!r}")
+            doubled_from_mod = _MOD_TO_DBL.get(contract_mod, "")
+            doubled_from_bg  = _get_doubled(bg)
+            if doubled_from_mod != doubled_from_bg:
+                mismatches.append(
+                    f"doubled: END_AUCTION.mod={contract_mod!r} → {doubled_from_mod!r} bg={doubled_from_bg!r}"
+                )
+        if mismatches:
+            print(
+                f"  WARNING board {board_number}: contract mismatch — "
+                + "; ".join(mismatches),
+                file=sys.stderr,
+            )
+
+    dec_tricks = end_game.get("trick")
     score_val = end_game.get("value")
     unit_val  = end_game.get("uval")
     unit_str  = (end_game.get("unit") or "").strip()
@@ -483,6 +644,13 @@ def fetch_board_data(url: str, http: requests.Session) -> dict:
     first_play_code = next(
         (e["payload"]["c"] for e in events if e["tt"] == "PLAY_CARD"), None
     )
+    # Fallback: if no PLAY_CARD events, get opening lead from FULL.tr
+    if not first_play_code:
+        _full_tr = (full.get("tr") or [])
+        if _full_tr:
+            _parts = _full_tr[0].split(",")
+            if len(_parts) >= 2:
+                first_play_code = _parts[1]
 
     return {
         "url":              url,
@@ -507,9 +675,10 @@ def fetch_board_data(url: str, http: requests.Session) -> dict:
         "optimum":          optimum,
         "contract_suit":    contract_suit,
         "contract_level":   contract_level,
+        "contract_mod":     contract_mod,
         "declarer_dir":     declarer_dir,
         "passed_out":       passed_out,
-        "ns_tricks":        ns_tricks,
+        "dec_tricks":       dec_tricks,
         "score_val":        score_val,
         "unit_val":         unit_val,
         "unit_str":         unit_str,
@@ -535,9 +704,10 @@ def format_txt(data: dict) -> str:
     optimum       = data["optimum"]
     contract_suit  = data["contract_suit"]
     contract_level = data["contract_level"]
+    contract_mod   = data["contract_mod"]
     declarer_dir   = data["declarer_dir"]
     passed_out     = data["passed_out"]
-    ns_tricks      = data["ns_tricks"]
+    dec_tricks     = data["dec_tricks"]
     score_val      = data["score_val"]
     unit_val       = data["unit_val"]
     unit_str       = data["unit_str"]
@@ -550,12 +720,7 @@ def format_txt(data: dict) -> str:
     # Contract details
     if contract_level and not passed_out:
         tricks_needed = 6 + int(contract_level)
-        if ns_tricks is not None:
-            declarer_ns = declarer_dir in ("N", "S")
-            dec_tricks  = ns_tricks if declarer_ns else (13 - ns_tricks)
-            overtricks  = dec_tricks - tricks_needed
-        else:
-            overtricks = None
+        overtricks    = (dec_tricks - tricks_needed) if dec_tricks is not None else None
     else:
         overtricks = None
 
@@ -614,7 +779,8 @@ def format_txt(data: dict) -> str:
     if passed_out:
         lines.append("  Passed out")
     elif contract_level:
-        contract_str = f"{contract_level}{SUIT_SYMBOL.get(contract_suit, contract_suit)}"
+        mod_str = {"D": " Dbl", "R": " Rdbl"}.get(contract_mod, "")
+        contract_str = f"{contract_level}{SUIT_SYMBOL.get(contract_suit, contract_suit)}{mod_str}"
         lines.append(f"  {contract_str} by {DIR_NAME.get(declarer_dir, declarer_dir)}")
     lines.append(f"  Opening lead: {opening_lead}")
 
@@ -622,9 +788,11 @@ def format_txt(data: dict) -> str:
     lines.extend(play_lines)
 
     section("RESULT")
-    if ns_tricks is not None:
-        ew_tricks = 13 - ns_tricks
-        lines.append(f"  NS tricks: {ns_tricks}   EW tricks: {ew_tricks}")
+    if dec_tricks is not None:
+        declarer_ns = declarer_dir in ("N", "S")
+        ns_t = dec_tricks if declarer_ns else (13 - dec_tricks)
+        ew_t = 13 - ns_t
+        lines.append(f"  NS tricks: {ns_t}   EW tricks: {ew_t}")
     if overtricks is not None:
         if overtricks == 0:
             made_str = "Made exactly"
@@ -660,9 +828,9 @@ def format_txt(data: dict) -> str:
 
 def _pbn_bid(bv: str) -> str:
     """Convert internal bid code to PBN string."""
-    if bv == "P": return "Pass"
-    if bv == "X": return "X"
-    if bv == "R": return "XX"
+    if bv == "P":           return "Pass"
+    if bv in ("X", "D"):   return "X"   # API uses "D" for Double
+    if bv == "R":           return "XX"
     suit_map = {"S": "S", "H": "H", "D": "D", "C": "C", "N": "NT"}
     return bv[1:] + suit_map.get(bv[0], bv[0])   # e.g. "S4" → "4S", "N1" → "1NT"
 
@@ -681,9 +849,10 @@ def to_pbn(data: dict) -> str:
     vulnerability = data["vulnerability"]
     contract_suit  = data["contract_suit"]
     contract_level = data["contract_level"]
+    contract_mod   = data["contract_mod"]
     declarer_dir   = data["declarer_dir"]
     passed_out     = data["passed_out"]
-    ns_tricks      = data["ns_tricks"]
+    dec_tricks     = data["dec_tricks"]
     score_val      = data["score_val"]
     events         = data["events"]
 
@@ -716,7 +885,7 @@ def to_pbn(data: dict) -> str:
     lines.append(f'[Dealer "{dealer_short}"]')
 
     # Vulnerability
-    vul_pbn = {"NONE": "None", "NORTH_SOUTH": "NS", "EAST_WEST": "EW", "BOTH": "Both"}
+    vul_pbn = {"NONE": "None", "NORTH_SOUTH": "NS", "EAST_WEST": "EW", "BOTH": "Both", "ALL": "Both"}
     lines.append(f'[Vulnerable "{vul_pbn.get(vulnerability, "None")}"]')
 
     # Deal: "first_dir:hand_first hand_next hand_next hand_next" clockwise
@@ -735,14 +904,14 @@ def to_pbn(data: dict) -> str:
         contract_str = "Pass"
     elif contract_level:
         suit_map = {"S": "S", "H": "H", "D": "D", "C": "C", "N": "NT"}
-        contract_str = f"{contract_level}{suit_map.get(contract_suit, contract_suit)}"
+        mod_str = {"D": "X", "R": "XX"}.get(contract_mod, "")
+        contract_str = f"{contract_level}{suit_map.get(contract_suit, contract_suit)}{mod_str}"
     else:
         contract_str = ""
     lines.append(f'[Contract "{contract_str}"]')
 
     # Result (tricks by declarer)
-    if ns_tricks is not None and declarer_dir:
-        dec_tricks = ns_tricks if declarer_dir in ("N", "S") else (13 - ns_tricks)
+    if dec_tricks is not None and declarer_dir:
         lines.append(f'[Result "{dec_tricks}"]')
 
     # Score
@@ -826,9 +995,9 @@ def _lin_hand(holding_list: list[str]) -> str:
 
 def _lin_bid(bv: str) -> str:
     """Convert internal bid code to LIN string."""
-    if bv == "P": return "p"
-    if bv == "X": return "d"
-    if bv == "R": return "r"
+    if bv == "P":           return "p"
+    if bv in ("X", "D"):   return "d"   # API uses "D" for Double
+    if bv == "R":           return "r"
     # "S4" → "4S", "N1" → "1N"
     return bv[1:] + bv[0]
 
@@ -842,7 +1011,7 @@ def to_lin(data: dict) -> str:
     dealer        = data["dealer"]
     vulnerability = data["vulnerability"]
     declarer_dir  = data["declarer_dir"]
-    ns_tricks     = data["ns_tricks"]
+    dec_tricks    = data["dec_tricks"]
     events        = data["events"]
 
     dealer_short = dealer[0] if dealer else "N"
@@ -885,7 +1054,7 @@ def to_lin(data: dict) -> str:
     parts.append(f"ah|Board {board_number}|")
 
     # Vulnerability
-    vul_lin = {"NONE": "o", "NORTH_SOUTH": "n", "EAST_WEST": "e", "BOTH": "b"}
+    vul_lin = {"NONE": "o", "NORTH_SOUTH": "n", "EAST_WEST": "e", "BOTH": "b", "ALL": "b"}
     parts.append(f"sv|{vul_lin.get(vulnerability, 'o')}|")
 
     # Bidding
@@ -900,7 +1069,7 @@ def to_lin(data: dict) -> str:
     parts.append("pg||\n")
 
     # Play
-    tricks, claim = extract_tricks(events)
+    tricks, _ = extract_tricks(events)
     for trick in tricks:
         leader = trick["leader"]
         cur_dir = leader
@@ -913,12 +1082,7 @@ def to_lin(data: dict) -> str:
             parts.append("pg||\n")
 
     # Claim or end
-    if claim:
-        if ns_tricks is not None and declarer_dir:
-            dec_tricks = ns_tricks if declarer_dir in ("N", "S") else (13 - ns_tricks)
-            parts.append(f"mc|{dec_tricks}|")
-    elif ns_tricks is not None and declarer_dir:
-        dec_tricks = ns_tricks if declarer_dir in ("N", "S") else (13 - ns_tricks)
+    if dec_tricks is not None and declarer_dir:
         parts.append(f"mc|{dec_tricks}|")
 
     return "".join(parts) + "\n"

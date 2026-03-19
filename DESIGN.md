@@ -9,6 +9,7 @@
 | `stats.lovebridge.com` | Vaadin | Statistics app (not used) |
 
 All data is served by a JSON REST API under `https://vugraph.lovebridge.com/api/archive/`.
+CLOSED (recent) sessions are also pushed via a WebSocket STOMP feed.
 
 ---
 
@@ -50,6 +51,26 @@ Base URL: `https://vugraph.lovebridge.com/api/archive/`
 | `board/{miniSessionId}/{boardNumber}` | Single board detail | Same as boards entry but includes hand distribution |
 | `watch/{miniSessionId}/{nsRegistrationId}/{boardNumber}` | Event stream | Auction + play events for one board-at-table |
 | `pair-frequencies/{miniSessionId}/{boardNumber}` | Per-table results | PAIR events only; always empty for TEAM events |
+| `team-frequencies/{miniSessionId}/{boardNumber}` | Per-match results | TEAM events only; always empty for PAIR events |
+
+### team-frequencies response
+
+Each entry covers one HOME vs VISITING match and contains `openResult` and `closedResult`
+sub-objects (one per room). Each result sub-object has `contract`, `decl`, `lead`, `result`,
+`score`, and `replay` fields. **Lead is populated even when `replay=False`** — i.e. the
+full card-by-card play was not recorded but the opening lead is still available.
+
+```json
+{
+  "registrations": {"HOME": 400345, "VISITING": 400346},
+  "openResult":   {"contract": "4S", "decl": "S", "lead": "HJ", "result": "+1", "score": 450, "replay": true},
+  "closedResult": {"contract": "4S", "decl": "N", "lead": "D4", "result": "=",  "score": 420, "replay": false},
+  "openReplay": true,
+  "closedReplay": false
+}
+```
+
+`HOME` team plays NS in the open room; `VISITING` team plays NS in the closed room.
 
 ### URL formats for the replay SPA
 
@@ -61,6 +82,18 @@ Round number is computed as:
 round = firstRound + max(0, (boardNumber - firstBoard)) // boardsPerRound
 ```
 
+### WebSocket STOMP feed (CLOSED sessions)
+
+CLOSED (recently-finished) sessions are pushed via:
+```
+wss://vugraph.lovebridge.com/api/websocket
+```
+
+The `--recent` mode of `lovebridge_event.py` connects with a STOMP handshake, subscribes to
+`/miniSessions`, collects all frames until the feed goes quiet, then processes each
+`status == "CLOSED"` session the same way as archived ones.  Requires the `websocket-client`
+package (`pip install websocket-client`).
+
 ---
 
 ## 4. Session Types
@@ -70,6 +103,7 @@ round = firstRound + max(0, (boardNumber - firstBoard)) // boardsPerRound
 | `session.type` | `"PAIR"` | `"TEAM"` |
 | `session.calcType` | `"MP"` | `"IMP"` |
 | `pair-frequencies` API | Returns per-table data | Always returns `[]` |
+| `team-frequencies` API | Always returns `[]` | Returns per-match data |
 | Team names in watch | `pairs`/`regs` in FULL | `tmDto` in FULL |
 | Tables per board | N tables (one per pair) | 2 tables (open + closed room) |
 | Table IDs | `"1"`, `"2"`, … | `"o"` (open), `"c"` (closed) |
@@ -87,13 +121,19 @@ Returns a list of typed event objects: `[{"tt": "<type>", "payload": {...}}, ...
 
 | `tt` | Key payload fields | Notes |
 |------|--------------------|-------|
-| `FULL` | `ps`, `pairs`, `regs`, `tmDto`, `bg`, `bd`, `bn` | First event; full state snapshot |
-| `END_AUCTION` | `suit`, `level`, `dec` (declarer dir), `pass` (`"t"`/`"f"`) | Summary of completed auction |
+| `FULL` | `ps`, `pairs`, `regs`, `tmDto`, `bg`, `bd`, `bn`, `tr` | First event; full state snapshot |
+| `END_AUCTION` | `suit`, `level`, `dec` (declarer dir), `pass` (`"t"`/`"f"`), `mod` | Summary of completed auction |
 | `PLAY_CARD` | `c` = card code | One event per card played |
 | `END_TRICK` | `wd` = winner direction | One per trick |
 | `CLAIM` | `dir`, `tcount` (total NS tricks), `expl` | Claimer's statement |
 | `CLAIM_ACCEPT` | — | Claim accepted |
-| `END_GAME` | `trick` (NS tricks), `value` (NS score), `uval` (IMP/MP), `unit` | Final result |
+| `END_GAME` | `trick` (declarer tricks), `value` (NS score), `uval` (IMP/MP), `unit` | Final result |
+
+> **`END_GAME.trick`** is **declarer tricks** (not NS tricks as the field name suggests).
+> For NS declarers this equals NS tricks; for EW declarers it equals EW tricks.
+> Do NOT apply `13 - trick` for EW declarers.
+
+> **`END_AUCTION.mod`** encodes doubled state: `""` = undoubled, `"D"` = doubled, `"R"` = redoubled.
 
 ### FULL event — key fields
 
@@ -106,6 +146,20 @@ Returns a list of typed event objects: `[{"tt": "<type>", "payload": {...}}, ...
 | `bg` | Bid list (see §6) | same |
 | `bd` | Hand distribution | same |
 | `bn` | Board number | same |
+| `tr` | Compact trick sequence (see below) | same — present when `replay=False` tables have cached play |
+
+### FULL.tr — trick sequence (fallback play data)
+
+When `PLAY_CARD` events are absent (e.g. `replay=False` tables), `tr` in the `FULL` event
+may still hold a compact record of the play as a list of comma-separated strings:
+
+```
+"{leader},{card1},{card2},{card3},{card4},{winner}"   ← complete trick
+"{leader},{card1},{card2},{card3},{card4}"            ← incomplete / claimed
+```
+
+Card codes use the same `{dir}{suit}{rank_int}` format as `PLAY_CARD.c`.
+`_lead_from_tr()` and `_play_from_tr()` extract lead and play sequence from this.
 
 ### tmDto structure (TEAM events only)
 
@@ -118,7 +172,9 @@ Returns a list of typed event objects: `[{"tt": "<type>", "payload": {...}}, ...
 }
 ```
 
-`tmDto` is the **authoritative** source for short team names in TEAM events. The `registrations` API returns long names (e.g. "Zimmermann (Captain: Marc Bompis)"); `tmDto.name` is the short display name shown in the SPA.
+`tmDto` is the **authoritative** source for short team names in TEAM events. The `registrations`
+API returns long names (e.g. "Zimmermann (Captain: Marc Bompis)"); `tmDto.name` is the short
+display name shown in the SPA.
 
 ### Card code format (`PLAY_CARD.c`)
 
@@ -133,7 +189,7 @@ Rank integers: 2–9 literal, 10=Ten, 11=Jack, 12=Queen, 13=King, 14=Ace.
 | Code | Meaning |
 |------|---------|
 | `P` | Pass |
-| `X` | Double |
+| `D` | Double (API sends `"D"`, **not** `"X"`) |
 | `R` | Redouble |
 | `{suit}{level}` | Bid — e.g. `H2` = 2♥, `N3` = 3NT, `S4` = 4♠ |
 
@@ -197,6 +253,7 @@ Key mappings:
 - `NSScore` / `EWScore` — IMPs or MPs (net score); `EWScore = -NSScore`
 - `RawScoreNS` — bridge point score (e.g. +140, -100)
 - `DDS` — blank (double-dummy analysis not computed)
+- `TricksMade` — declarer tricks (from `END_GAME.trick` or derived from result string)
 
 ### LIN (BBO format)
 
@@ -215,6 +272,7 @@ qx|c1|...
 **PAIR structure** (single `vg|` block):
 ```
 vg|EventName,MatchName,M,firstBoard,lastBoard|
+rs|score1,score2,...|
 qx|1|st||md|...|sv|...|mb|...|pg||pc|...|pg||mc|{n}|pg||
 qx|1|...  ← second table same board
 qx|2|...
@@ -227,6 +285,7 @@ LIN encoding details:
 - `mb|` bids: `p`=pass, `d`=dbl, `r`=rdbl, `1C`/`2H`/`3N` etc.
 - `pc|` cards: `S4`=4♠, `HJ`=J♥, etc.
 - `mc|{n}` = claim for n total NS tricks; `pg||` after each trick
+- `rs|` scores: one entry per table in board order (`o`/`c` for TEAM, index for PAIR)
 
 ### PBN (Portable Bridge Notation 2.1)
 
@@ -254,45 +313,72 @@ Play format: N/E/S/W columns; `*` if claimed; blank line terminator.
 |--------|-------|--------|---------|
 | `lovebridge_board.py` | Single replay URL | `board.txt`, `board.pbn`, `board.lin` | Detailed human-readable view of one board (all tables shown) |
 | `lovebridge_crawl.py` | — | `lovebridge_deals.csv` | Flat index of every deal in the archive with session metadata and optional per-table contract/result |
-| `lovebridge_event.py` | Session URL or `--all` | `output/{mid}.lin`, `output/{mid}.pbn`, `lovebridge_full.csv` | Full auction/play export; one LIN+PBN per session, one combined CSV for all |
+| `lovebridge_event.py` | Session URL or `--archive`/`--recent` | `output/{mid}.lin`, `output/{mid}.pbn`, `lovebridge_full.csv` | Full auction/play export; one LIN+PBN per session, one combined CSV for all |
 
 ### lovebridge_board.py
 
 Shared library and standalone script. Exports constants, HTTP helpers, card/bid
-formatters, and the `fetch_board` / `fetch_watch` / `fetch_pair_frequencies` functions
-used by the other scripts.
+formatters, and the `fetch_board` / `fetch_watch` / `fetch_pair_frequencies` /
+`fetch_team_frequencies` functions used by the other scripts.
 
 ### lovebridge_crawl.py
 
 Parallel crawl of all archived sessions. Uses `ThreadPoolExecutor` (default 5 workers).
-Per-table mode (`--per-table`) adds one `pair-frequencies` API call per board to
-retrieve per-table contract and result data.
-
-For TEAM sessions, the multi-match discovery loop (one `fetch_watch` per reg ID) runs
-sequentially within each worker. This is the main performance bottleneck for TEAM
-sessions with many registered teams.
+Per-table mode (`--per-table`) adds frequency API calls per board:
+- **PAIR sessions**: `pair-frequencies` — one call per board; gives per-table contract/result
+- **TEAM sessions**: `team-frequencies` — one call per board; gives open+closed room
+  results including leads (available even when `replay=False`)
 
 ### lovebridge_event.py
 
 Fetches full auction and play data for export to LIN/PBN/CSV.
 
-**Single-session flow** (`export_event`):
+**Output layout** (controlled by `--out`, default `output/`):
+```
+{out}/archive/{mid}.csv/.lin/.pbn   — archived sessions
+{out}/recent/{mid}.csv/.lin/.pbn    — closed (recent) sessions
+{out}/lovebridge_full.csv           — combined rows from all sessions
+```
+
+**Input modes**:
+- Single URL: `py lovebridge_event.py "<url>"`
+- `--archive`: fetch all `status == "ARCHIVED"` sessions from the REST API
+- `--recent`: fetch all `status == "CLOSED"` sessions from the WebSocket STOMP feed
+- (neither flag): run both `--archive` and `--recent`
+
+**Single-session flow** (`_export_session`):
 1. Resolve URL → `miniSessionId` + session metadata
 2. Fetch board list and registrations
 3. For PAIR: `fetch_all_pair_plays()` — pair-frequencies + concurrent watch calls
-4. For TEAM: `fetch_all_team_plays()` — match discovery + concurrent watch calls per match
+4. For TEAM: `fetch_all_team_plays()` — match discovery + concurrent watch calls per match,
+   then supplement missing leads from `team-frequencies`
 5. Build CSV rows (`build_csv_rows`), LIN (`build_lin`), PBN (`build_pbn`)
 6. Write files
 
-**Bulk-export flow** (`export_all` with `--all`):
-- Iterates all archived sessions sequentially
-- `--skip-existing` skips sessions where `output/{mid}.lin` already exists (resume-safe)
+**Bulk-export flow** (`export_all` with `--archive`/`--recent`):
+- Iterates sessions sequentially; `--skip-existing` skips where `{out}/*.lin` already exists
 - Accumulates all CSV rows in memory; writes one `lovebridge_full.csv` at the end
 
 ---
 
 ## 10. Key Implementation Notes
 
+- **`END_GAME.trick` = declarer tricks**: The API field is misleadingly named. It always
+  holds the number of tricks won by the declaring side, regardless of direction. Never apply
+  `13 - trick` for EW declarers — that was a past bug, now fixed.
+- **Bid code `"D"` = Double**: The API sends `"D"` for Double in the `bg` array, not `"X"`.
+  Both `parse_bid()` and `_get_doubled()` handle `"X"` as an alias for backwards compatibility.
+- **`"ALL"` vulnerability**: `board.vulnerability` returns `"ALL"` (not `"BOTH"`) for
+  both-vulnerable boards. All mapping dicts include `"ALL"` as an alias for `"BOTH"`.
+- **`tr` fallback for play data**: When `PLAY_CARD` events are absent (`replay=False`),
+  the `FULL` event's `tr` field may contain a compact trick sequence. `_lead_from_tr()` and
+  `_play_from_tr()` extract lead and play sequence from it.
+- **Lead fallback from `team-frequencies`**: For TEAM sessions where the watch stream has
+  no play data but `team-frequencies` has a lead, `fetch_all_team_plays()` supplements
+  the `lead` field post-hoc.
+- **Contract cross-validation**: `_parse_board_play()` cross-checks the contract derived
+  from `END_AUCTION` against what is derivable from the `bg` bid list. Mismatches are
+  printed to stderr as warnings.
 - **NS-only watch data**: For TEAM events, only the NS team's watch stream for a board
   is non-empty. The EW team's ID returns `[]`. This is why match discovery must probe
   every registration ID.

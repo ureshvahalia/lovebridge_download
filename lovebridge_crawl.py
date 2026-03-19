@@ -111,6 +111,23 @@ def fetch_pair_frequencies(
     return data if isinstance(data, list) else []
 
 
+def fetch_team_frequencies(
+    http: requests.Session, mini_session_id: str, board_number: int
+) -> list[dict]:
+    """Return per-match data for one board in a TEAM session.
+
+    Each entry covers one match (HOME vs VISITING team) and contains
+    openResult and closedResult sub-objects, each with contract, declarer,
+    lead, result, score, and replay fields.  Lead is populated even when
+    replay=False (i.e. full card-by-card play is not available).
+    """
+    data = safe_get(
+        http,
+        f"{BASE_URL}/api/archive/team-frequencies/{mini_session_id}/{board_number}",
+    )
+    return data if isinstance(data, list) else []
+
+
 def fetch_watch(
     http: requests.Session, mini_session_id: str, ns: int, board_number: int
 ) -> list[dict]:
@@ -221,16 +238,84 @@ def board_rows_for_session(
     *,
     per_table: bool,
     matches: list[dict] | None = None,
+    team_freqs: dict[int, list[dict]] | None = None,
 ) -> list[dict]:
-    """Build output rows for one session's boards."""
+    """Build output rows for one session's boards.
+
+    For PAIR sessions (per_table mode) board_freqs holds pair-frequencies data.
+    For TEAM sessions (per_table mode) team_freqs holds team-frequencies data,
+    which provides leads for all tables even when full replay is unavailable.
+    """
     mid = session["miniSessionId"]
     smeta = session_meta(session)
     rows = []
 
     event_name_col = clean_name(session.get("tournamentName", "") or "")
 
-    # For TEAM sessions iterate once per match; for all other types iterate once
+    # ------------------------------------------------------------------
+    # TEAM sessions in per-table mode: use team-frequencies directly.
+    # Each entry covers one HOME vs VISITING match with openResult and
+    # closedResult sub-objects (one per room/table).
+    # We skip the match_list loop to avoid duplicating boards.
+    # ------------------------------------------------------------------
+    if per_table and team_freqs is not None:
+        for board in boards:
+            bn: int | None = board.get("boardNumber")
+            if bn is None:
+                continue
+            base_board = {
+                "EventName":     event_name_col,
+                **smeta,
+                "board_number":  bn,
+                "dealer":        board.get("dealer"),
+                "vulnerability": board.get("vulnerability"),
+                "played":        board.get("played"),
+                "session_url":   session_url(mid),
+            }
+            tfreqs_for_board = team_freqs.get(bn, [])
+            if not tfreqs_for_board:
+                # No team-frequency data for this board; emit a bare row.
+                rows.append({**base_board, "MatchName": _make_match_name(session)})
+                continue
+            for tf_entry in tfreqs_for_board:
+                home_id: int | None = tf_entry.get("registrations", {}).get("HOME")
+                visiting_id: int | None = tf_entry.get("registrations", {}).get("VISITING")
+                home_name    = reg_names.get(home_id, "") if home_id is not None else ""
+                visiting_name = reg_names.get(visiting_id, "") if visiting_id is not None else ""
+                match_name_col = _make_match_name(session, home_name, visiting_name)
+                base = {**base_board, "MatchName": match_name_col}
+
+                # Emit one row for the open room (HOME plays NS) and one for
+                # the closed room (VISITING plays NS).
+                for ns_id, ew_id, result_data, replay_flag in (
+                    (home_id,     visiting_id, tf_entry.get("openResult",   {}), tf_entry.get("openReplay")),
+                    (visiting_id, home_id,     tf_entry.get("closedResult", {}), tf_entry.get("closedReplay")),
+                ):
+                    score = result_data.get("score")
+                    rows.append({
+                        **base,
+                        "ns_registration_id":   ns_id,
+                        "ns_registration_name": reg_names.get(ns_id, "") if ns_id is not None else "",
+                        "ew_registration_id":   ew_id,
+                        "ew_registration_name": reg_names.get(ew_id, "") if ew_id is not None else "",
+                        "declarer":    result_data.get("decl"),
+                        "contract":    result_data.get("contract"),
+                        "lead":        result_data.get("lead"),
+                        "result":      result_data.get("result"),
+                        "ns_score":    score,
+                        "ew_score":    (-score) if score is not None else None,
+                        "ns_points":   None,
+                        "ew_points":   None,
+                        "replay_available": replay_flag,
+                        "replay_url":  replay_url(session, ns_id, bn) if ns_id else "",
+                    })
+        return rows
+
+    # ------------------------------------------------------------------
+    # PAIR sessions (and TEAM sessions without per-table data).
+    # For TEAM sessions iterate once per match; for all other types once
     # with no team names (matches list is empty or absent).
+    # ------------------------------------------------------------------
     match_list: list[dict] = matches if matches else [{}]
 
     for match in match_list:
@@ -239,7 +324,7 @@ def board_rows_for_session(
         match_name_col = _make_match_name(session, team1, team2)
 
         for board in boards:
-            bn: int | None = board.get("boardNumber")
+            bn = board.get("boardNumber")
             if bn is None:
                 continue
             base = {
@@ -281,8 +366,8 @@ def board_rows_for_session(
                             "replay_url":  replay_url(session, ns_id, bn) if ns_id else "",
                         })
                 elif match:
-                    # TEAM event: pair-frequencies is always empty.  Use the match
-                    # data collected from tmDto to emit one row per match per board.
+                    # TEAM event fallback (team-frequencies unavailable).
+                    # Emit one row per match per board with nulls for play fields.
                     ns_id = match.get("ns_reg_id")
                     ew_id = match.get("ew_reg_id")
                     rows.append({
@@ -355,7 +440,7 @@ def crawl(args: argparse.Namespace) -> None:
 
     def process_session(
         session: dict,
-    ) -> tuple[dict, list[dict], dict[int, str], dict[int, list[dict]] | None, list[dict]]:
+    ) -> tuple[dict, list[dict], dict[int, str], dict[int, list[dict]] | None, list[dict], dict[int, list[dict]] | None]:
         mid = session["miniSessionId"]
         boards = fetch_boards(http, mid)
 
@@ -406,20 +491,28 @@ def crawl(args: argparse.Namespace) -> None:
                             })
 
         board_freqs: dict[int, list[dict]] | None = None
+        team_freqs: dict[int, list[dict]] | None = None
         if args.per_table:
-            # One pair-frequencies call per board — tells us exactly which
-            # NS/EW pair played each board and what the result was.
-            board_freqs = {}
-            for board in boards:
-                bn = board["boardNumber"]
-                board_freqs[bn] = fetch_pair_frequencies(http, mid, bn)
+            if session.get("type") == "TEAM":
+                # TEAM sessions: use team-frequencies which provides leads
+                # for all tables even when full replay is unavailable.
+                team_freqs = {}
+                for board in boards:
+                    bn = board["boardNumber"]
+                    team_freqs[bn] = fetch_team_frequencies(http, mid, bn)
+            else:
+                # PAIR/other sessions: use pair-frequencies per board.
+                board_freqs = {}
+                for board in boards:
+                    bn = board["boardNumber"]
+                    board_freqs[bn] = fetch_pair_frequencies(http, mid, bn)
 
         if args.delay:
             time.sleep(args.delay)
 
-        return session, boards, reg_names, board_freqs, matches
+        return session, boards, reg_names, board_freqs, matches, team_freqs
 
-    mode_label = "+ pair-frequencies " if args.per_table else ""
+    mode_label = "+ frequencies " if args.per_table else ""
     print(
         f"\nFetching boards {mode_label}for {len(archived)} sessions "
         f"(workers={args.workers}, delay={args.delay}s) …\n",
@@ -432,11 +525,12 @@ def crawl(args: argparse.Namespace) -> None:
             session = futures[future]
             mid = session["miniSessionId"]
             try:
-                session, boards, reg_names, board_freqs, matches = future.result()
+                session, boards, reg_names, board_freqs, matches, team_freqs = future.result()
                 rows = board_rows_for_session(
                     session, boards, reg_names, board_freqs,
                     per_table=args.per_table,
                     matches=matches,
+                    team_freqs=team_freqs,
                 )
                 all_rows.extend(rows)
                 done += 1
@@ -445,6 +539,9 @@ def crawl(args: argparse.Namespace) -> None:
                 if board_freqs is not None:
                     total_freqs = sum(len(v) for v in board_freqs.values())
                     extra = f"  table_plays={total_freqs:>4}"
+                elif team_freqs is not None:
+                    total_tfreqs = sum(len(v) for v in team_freqs.values())
+                    extra = f"  team_tables={total_tfreqs:>4}"
                 print(
                     f"  [{done:>4}/{len(archived)}] {mid:40s} "
                     f"boards={len(boards):>3}  regs={len(reg_names):>3}  matches={len(matches):>2}{extra}",

@@ -2,25 +2,34 @@
 """
 LoveBridge Event Exporter
 =========================
-Fetches all board plays for one mini-session and writes three output files:
+Fetches all board plays for one or more mini-sessions and writes per-session files
+plus a single combined CSV.
 
-  output/{mini_session_id}.csv  — one row per board-at-table
-  output/{mini_session_id}.lin  — multi-board BBO LIN file
-  output/{mini_session_id}.pbn  — multi-board PBN 2.1 file
+Output layout (base directory controlled by --out, default: output/)
+  {out}/archive/{mid}.csv/.lin/.pbn   — one file-set per archived session
+  {out}/recent/{mid}.csv/.lin/.pbn    — one file-set per closed (recent) session
+  {out}/lovebridge_full.csv           — combined rows from all sessions processed
 
-Input is the session-level URL (from the session screen), e.g.:
-  https://vugraph.lovebridge.com/screen/hkcba_132898_1_1
+Input modes
+-----------
+  Single URL : process one session by URL
+  --archive  : fetch all ARCHIVED sessions from the REST API
+  --recent   : fetch all CLOSED sessions from the WebSocket feed
+  (neither)  : run both --archive and --recent
 
 A replay URL (/screen/{serverId}/{segmentId}?screen=replay&...) is also
-accepted; the miniSessionId is looked up automatically in that case.
+accepted for the single-URL mode; the miniSessionId is looked up automatically.
 
 Usage:
   py lovebridge_event.py "https://vugraph.lovebridge.com/screen/hkcba_132898_1_1"
-  py lovebridge_event.py "<url>" --output output/mymatch
-  py lovebridge_event.py "<url>" --workers 8 --delay 0.1
+  py lovebridge_event.py --archive --skip-existing --workers 10
+  py lovebridge_event.py --recent  --skip-existing --workers 10
+  py lovebridge_event.py           --skip-existing --workers 10   # both
+  py lovebridge_event.py "<url>" --out mydir
 """
 
 import csv
+import json
 import os
 import sys
 import time
@@ -44,11 +53,14 @@ from lovebridge_board import (
     _lin_bid,
     _pbn_hand,
     _pbn_bid,
+    _get_doubled,
+    _derive_contract_from_bg,
     extract_tricks,
     find_mini_session_id,
     fetch_board,
     fetch_watch,
     fetch_pair_frequencies,
+    fetch_team_frequencies,
 )
 
 # ---------------------------------------------------------------------------
@@ -73,7 +85,7 @@ class BoardPlay(TypedDict):
     declarer_dir:   str
     passed_out:     bool
     doubled:        str                     # "" / "X" / "XX"
-    ns_tricks:      int | None
+    dec_tricks:     int | None
     raw_score_ns:   int | None
     net_score_ns:   int | None              # IMPs or MPs (from END_GAME uval)
     unit_str:       str                     # "IMP", "MP", …
@@ -227,6 +239,42 @@ def _parse_board_play(
         contract_suit = contract_level = declarer_dir = ""
         passed_out = False
 
+    # Cross-validate: full contract from END_AUCTION vs. derived from bg auction
+    _MOD_TO_DBL = {"D": "X", "R": "XX"}
+    mod_val = end_auc.get("mod", "") if end_auc else ""
+    if end_auc:
+        bg_level, bg_suit, bg_dec, bg_passed = _derive_contract_from_bg(bg)
+        mismatches = []
+        if passed_out:
+            if not bg_passed:
+                mismatches.append(
+                    f"passed_out: END_AUCTION says yes but bg has contract {bg_level}{bg_suit}"
+                )
+        elif bg_passed:
+            mismatches.append(
+                f"passed_out: bg says yes but END_AUCTION has {contract_level}{contract_suit} by {declarer_dir}"
+            )
+        else:
+            if str(contract_level) != bg_level:
+                mismatches.append(f"level: END_AUCTION={contract_level!r} bg={bg_level!r}")
+            if contract_suit != bg_suit:
+                mismatches.append(f"suit: END_AUCTION={contract_suit!r} bg={bg_suit!r}")
+            if declarer_dir != bg_dec:
+                mismatches.append(f"declarer: END_AUCTION={declarer_dir!r} bg={bg_dec!r}")
+            doubled_from_mod = _MOD_TO_DBL.get(mod_val, "")
+            doubled_from_bg  = _get_doubled(bg)
+            if doubled_from_mod != doubled_from_bg:
+                mismatches.append(
+                    f"doubled: END_AUCTION.mod={mod_val!r} → {doubled_from_mod!r} bg={doubled_from_bg!r}"
+                )
+        if mismatches:
+            print(
+                f"  WARNING board {board_number} ns={ns_reg_id}: contract mismatch — "
+                + "; ".join(mismatches),
+                file=sys.stderr,
+            )
+    doubled = _MOD_TO_DBL.get(mod_val, "") if end_auc else _get_doubled(bg)
+
     return BoardPlay(
         board_number   = board_number,
         table_id       = table_id,
@@ -244,13 +292,13 @@ def _parse_board_play(
         contract_suit  = contract_suit,
         declarer_dir   = declarer_dir,
         passed_out     = passed_out,
-        doubled        = _get_doubled(bg),
-        ns_tricks      = end_game.get("trick"),
+        doubled        = doubled,
+        dec_tricks     = end_game.get("trick"),
         raw_score_ns   = end_game.get("value"),
         net_score_ns   = end_game.get("uval"),
         unit_str       = (end_game.get("unit") or "").strip(),
-        lead           = _lead_csv(events),
-        play_seq       = _play_csv(events),
+        lead           = _lead_csv(events) or _lead_from_tr(full.get("tr") or []),
+        play_seq       = _play_csv(events) or _play_from_tr(full.get("tr") or []),
     )
 
 # ---------------------------------------------------------------------------
@@ -295,7 +343,7 @@ def fetch_all_team_plays(
             time.sleep(delay)
         return reg_id, bn, events
 
-    print(f"  Fetching {len(tasks)} watch streams (TEAM) …", file=sys.stderr)
+    # print(f"  Fetching {len(tasks)} watch streams (TEAM) …", file=sys.stderr)
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {pool.submit(_fetch_watch, r, b): (r, b) for r, b in tasks}
         done = 0
@@ -306,11 +354,11 @@ def fetch_all_team_plays(
                 r, b, events = future.result()
                 if events:
                     raw_results.append((r, b, events))
-                print(
-                    f"  [{done:>4}/{len(tasks)}] reg={r} board={b} "
-                    f"{'ok' if events else 'empty'}",
-                    file=sys.stderr,
-                )
+                # print(
+                #     f"  [{done:>4}/{len(tasks)}] reg={r} board={b} "
+                #     f"{'ok' if events else 'empty'}",
+                #     file=sys.stderr,
+                # )
             except Exception as exc:
                 print(f"  [{done:>4}/{len(tasks)}] ERROR reg={reg_id} board={bn}: {exc}", file=sys.stderr)
 
@@ -347,6 +395,25 @@ def fetch_all_team_plays(
             plays.append(play)
 
     plays.sort(key=lambda p: (p["board_number"], p["ns_reg_id"]))
+
+    # Supplement leads from team-frequencies for tables where the watch stream
+    # had no PLAY_CARD events (replay not available but lead was still recorded).
+    tf_leads: dict[tuple[int, int], str] = {}
+    for bn in board_numbers:
+        for entry in fetch_team_frequencies(http, mini_session_id, bn):
+            regs = entry.get("registrations", {})
+            for reg_key, result_key in (("HOME", "openResult"), ("VISITING", "closedResult")):
+                reg_id = regs.get(reg_key)
+                lead   = (entry.get(result_key) or {}).get("lead") or ""
+                if reg_id and lead:
+                    tf_leads[(bn, reg_id)] = lead
+
+    for play in plays:
+        if not play["lead"]:
+            tf_lead = tf_leads.get((play["board_number"], play["ns_reg_id"]))
+            if tf_lead:
+                play["lead"] = tf_lead
+
     return plays
 
 # ---------------------------------------------------------------------------
@@ -401,7 +468,7 @@ def fetch_all_pair_plays(
             time.sleep(delay)
         return ns_id, ew_id, bn, idx, events
 
-    print(f"  Fetching {len(tasks)} watch streams (PAIR) …", file=sys.stderr)
+    # print(f"  Fetching {len(tasks)} watch streams (PAIR) …", file=sys.stderr)
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {pool.submit(_fetch_watch, ns, ew, bn, idx): (ns, bn) for ns, ew, bn, idx in tasks}
         done = 0
@@ -411,11 +478,11 @@ def fetch_all_pair_plays(
             try:
                 ns, ew, board_num, idx, events = future.result()
                 raw_results.append((ns, ew, board_num, idx, events))
-                print(
-                    f"  [{done:>4}/{len(tasks)}] ns={ns} board={board_num} "
-                    f"{'ok' if events else 'empty'}",
-                    file=sys.stderr,
-                )
+                # print(
+                #     f"  [{done:>4}/{len(tasks)}] ns={ns} board={board_num} "
+                #     f"{'ok' if events else 'empty'}",
+                #     file=sys.stderr,
+                # )
             except Exception as exc:
                 print(f"  [{done:>4}/{len(tasks)}] ERROR ns={ns_id} board={bn}: {exc}", file=sys.stderr)
 
@@ -439,27 +506,11 @@ def fetch_all_pair_plays(
 # ---------------------------------------------------------------------------
 
 def _bid_to_csv(bv: str) -> str:
-    """'S4'→'4S', 'N1'→'1N', 'P'→'P', 'X'→'X', 'R'→'XX'."""
-    if bv == "P": return "P"
-    if bv == "X": return "X"
-    if bv == "R": return "XX"
+    """'S4'→'4S', 'N1'→'1N', 'P'→'P', 'X'/'D'→'X', 'R'→'XX'."""
+    if bv == "P":           return "P"
+    if bv in ("X", "D"):   return "X"   # API uses "D" for Double
+    if bv == "R":           return "XX"
     return f"{bv[1:]}{bv[0]}"       # suit{level} → {level}suit
-
-
-def _get_doubled(bg: list[dict]) -> str:
-    """Return '' / 'X' / 'XX' — final doubled state of the auction."""
-    status = ""
-    for call in bg:
-        bv = call.get("bv", "")
-        if bv == "P":
-            continue
-        elif bv == "X":
-            status = "X"
-        elif bv == "R":
-            status = "XX"
-        else:
-            status = ""          # level bid resets
-    return status
 
 
 def _contract_to_csv(level: str, suit: str, doubled: str, passed_out: bool) -> str:
@@ -490,15 +541,15 @@ def _bidding_md(bg: list[dict]) -> str:
 
 
 def _vul_to_csv(vul: str) -> str:
-    return {"NONE": "Z", "NORTH_SOUTH": "N", "EAST_WEST": "E", "BOTH": "B"}.get(vul, "Z")
+    return {"NONE": "Z", "NORTH_SOUTH": "N", "EAST_WEST": "E", "BOTH": "B", "ALL": "B"}.get(vul, "Z")
 
 
 def _vul_to_lin(vul: str) -> str:
-    return {"NONE": "o", "NORTH_SOUTH": "n", "EAST_WEST": "e", "BOTH": "b"}.get(vul, "o")
+    return {"NONE": "o", "NORTH_SOUTH": "n", "EAST_WEST": "e", "BOTH": "b", "ALL": "b"}.get(vul, "o")
 
 
 def _vul_to_pbn(vul: str) -> str:
-    return {"NONE": "None", "NORTH_SOUTH": "NS", "EAST_WEST": "EW", "BOTH": "Both"}.get(vul, "None")
+    return {"NONE": "None", "NORTH_SOUTH": "NS", "EAST_WEST": "EW", "BOTH": "Both", "ALL": "Both"}.get(vul, "None")
 
 
 def _scoring_form(session: dict) -> str:
@@ -515,11 +566,10 @@ def _scoring_code(session: dict) -> str:
     return {"IMP": "I", "MP": "M", "BAM": "B"}.get(session.get("calcType", ""), "I")
 
 
-def _result_str(ns_tricks: int | None, declarer_dir: str, level: str, passed_out: bool) -> str:
-    if passed_out or ns_tricks is None or not level or not declarer_dir:
+def _result_str(dec_tricks: int | None, declarer_dir: str, level: str, passed_out: bool) -> str:
+    if passed_out or dec_tricks is None or not level or not declarer_dir:
         return ""
     tricks_needed = 6 + int(level)
-    dec_tricks    = ns_tricks if declarer_dir in ("N", "S") else (13 - ns_tricks)
     diff = dec_tricks - tricks_needed
     if diff == 0:   return "="
     if diff > 0:    return f"+{diff}"
@@ -536,7 +586,7 @@ def _rs_code(play: BoardPlay) -> str:
     if not level or not dec:
         return ""
     dbl   = {"": "", "X": "x", "XX": "xx"}.get(play["doubled"], "")
-    res   = _result_str(play["ns_tricks"], dec, level, False)
+    res   = _result_str(play["dec_tricks"], dec, level, False)
     return f"{level}{suit}{dec}{dbl}{res}"
 
 
@@ -563,6 +613,44 @@ def _lead_csv(events: list[dict]) -> str:
             _, suit, rank = parse_card(evt["payload"]["c"])
             return suit + RANK_DISPLAY[rank]
     return ""
+
+
+def _lead_from_tr(tr: list[str]) -> str:
+    """Extract opening lead from the FULL-event tr trick sequence.
+
+    Each tr entry is '{leader},{dir}{suit}{rank},…,{winner}' (complete trick)
+    or '{leader},{dir}{suit}{rank},…' (incomplete / claim).  The first card
+    of the first trick is the opening lead.
+    """
+    if not tr:
+        return ""
+    parts = tr[0].split(",")
+    if len(parts) < 2:
+        return ""
+    try:
+        _, suit, rank = parse_card(parts[1])
+        return suit + RANK_DISPLAY[rank]
+    except Exception:
+        return ""
+
+
+def _play_from_tr(tr: list[str]) -> str:
+    """Reconstruct play sequence from the FULL-event tr trick sequence."""
+    cards: list[str] = []
+    for trick in tr:
+        parts = trick.split(",")
+        # parts[0] = leader direction; parts[-1] = winner direction (1 char) for
+        # complete tricks, or a card code for incomplete tricks.
+        card_parts = parts[1:]
+        if card_parts and len(card_parts[-1]) == 1:
+            card_parts = card_parts[:-1]      # strip winner direction
+        for code in card_parts:
+            try:
+                _, suit, rank = parse_card(code)
+                cards.append(suit + RANK_DISPLAY[rank])
+            except Exception:
+                pass
+    return "_".join(cards)
 
 # ---------------------------------------------------------------------------
 # CSV builder
@@ -636,12 +724,9 @@ def build_csv_rows(
             play["contract_level"], play["contract_suit"],
             play["doubled"], play["passed_out"],
         )
-        dec_dir   = play["declarer_dir"]
-        nt        = play["ns_tricks"]
-        if nt is not None and dec_dir:
-            tricks_made: int | str = nt if dec_dir in ("N", "S") else (13 - nt)
-        else:
-            tricks_made = ""
+        dec_dir    = play["declarer_dir"]
+        dec_tricks = play["dec_tricks"]
+        tricks_made: int | str = dec_tricks if (dec_tricks is not None and dec_dir) else ""
 
         ns = play["net_score_ns"]
         rows.append({
@@ -733,10 +818,9 @@ def _board_lin_block(play: BoardPlay, include_pn: bool = False) -> str:
             parts.append("pg||\n")
 
     # Result
-    dec_dir   = play["declarer_dir"]
-    ns_tricks = play["ns_tricks"]
-    if ns_tricks is not None and dec_dir:
-        dec_tricks = ns_tricks if dec_dir in ("N", "S") else (13 - ns_tricks)
+    dec_dir    = play["declarer_dir"]
+    dec_tricks = play["dec_tricks"]
+    if dec_tricks is not None and dec_dir:
         parts.append(f"mc|{dec_tricks}|")
     parts.append("pg||\n")
 
@@ -880,10 +964,9 @@ def build_pbn(
                 contract_str = ""
             rec.append(f'[Contract "{contract_str}"]')
 
-            ns_tricks = play["ns_tricks"]
-            dec_dir   = play["declarer_dir"]
-            if ns_tricks is not None and dec_dir:
-                dec_tricks = ns_tricks if dec_dir in ("N", "S") else (13 - ns_tricks)
+            dec_tricks = play["dec_tricks"]
+            dec_dir    = play["declarer_dir"]
+            if dec_tricks is not None and dec_dir:
                 rec.append(f'[Result "{dec_tricks}"]')
 
             raw = play["raw_score_ns"]
@@ -983,40 +1066,6 @@ def _make_match_name(session: dict, team1: str = "", team2: str = "") -> str:
     return base
 
 
-def _export_dry_run(
-    mini_session_id: str,
-    session:         dict,
-    matches:         list[tuple[str, str]],   # [(team1, team2), …]
-    args:            argparse.Namespace,
-) -> None:
-    """Dry-run: compute and write EventName / MatchName without fetching play data."""
-    tournament  = _clean(session.get("tournamentName", "") or "")
-    event_label = tournament
-
-    # Build one row per match; fall back to a single no-team row for PAIR events
-    if not matches:
-        matches = [("", "")]
-
-    rows = []
-    for team1, team2 in matches:
-        match_name = _make_match_name(session, team1, team2)
-        print(f"\n  EventName : {event_label!r}", file=sys.stderr)
-        print(f"  MatchName : {match_name!r}", file=sys.stderr)
-        rows.append({
-            "miniSessionId": mini_session_id,
-            "EventName":     event_label,
-            "MatchName":     match_name,
-        })
-
-    os.makedirs("output", exist_ok=True)
-    base_path = args.output or os.path.join("output", mini_session_id)
-    out_path  = base_path + "_names.csv"
-    with open(out_path, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=["miniSessionId", "EventName", "MatchName"])
-        writer.writeheader()
-        writer.writerows(rows)
-    print(f"\nWritten to {out_path!r}", file=sys.stderr)
-
 
 # ---------------------------------------------------------------------------
 # Core per-session export (shared by single-URL and bulk modes)
@@ -1052,38 +1101,12 @@ def _export_session(
     }
     print(f"  boards: {len(boards)}   registrations: {len(reg_names)}", file=sys.stderr)
 
-    # Dry-run: output names only, skip all play fetching
-    if getattr(args, "dry_run", False):
-        dry_matches: list[tuple[str, str]] = []
-        if session.get("type") == "TEAM" and boards and reg_names:
-            first_bn = min((b["boardNumber"] for b in boards if b.get("boardNumber")), default=None)
-            if first_bn is not None:
-                seen_pairs: set[tuple[int, int]] = set()
-                for try_reg_id in sorted(reg_names.keys()):
-                    events   = fetch_watch(http, mini_session_id, try_reg_id, first_bn)
-                    full_evt = next((e["payload"] for e in events if e["tt"] == "FULL"), {})
-                    tm       = full_evt.get("tmDto", {})
-                    hteam    = tm.get("hteam", {})
-                    vteam    = tm.get("vteam", {})
-                    h_id = hteam.get("registrationId") if hteam else None
-                    v_id = vteam.get("registrationId") if vteam else None
-                    if h_id and v_id:
-                        pair_key = (min(h_id, v_id), max(h_id, v_id))
-                        if pair_key not in seen_pairs:
-                            seen_pairs.add(pair_key)
-                            dry_matches.append((
-                                _clean(str(hteam.get("name", ""))),
-                                _clean(str(vteam.get("name", ""))),
-                            ))
-        _export_dry_run(mini_session_id, session, dry_matches, args)
-        return []
-
     # Fetch all table plays
-    print(
-        f"\nFetching replay data "
-        f"(workers={args.workers}, delay={args.delay}s) …\n",
-        file=sys.stderr,
-    )
+    # print(
+    #     f"\nFetching replay data "
+    #     f"(workers={args.workers}, delay={args.delay}s) …\n",
+    #     file=sys.stderr,
+    # )
     session_type = session.get("type", "")
     if session_type == "TEAM":
         plays = fetch_all_team_plays(
@@ -1096,35 +1119,37 @@ def _export_session(
             workers=args.workers, delay=args.delay,
         )
 
-    print(f"\n  Total board plays fetched: {len(plays)}", file=sys.stderr)
+    # print(f"\n  Total board plays fetched: {len(plays)}", file=sys.stderr)
     if not plays:
         print("  No play data found — skipping.", file=sys.stderr)
         return []
 
-    # Determine LIN/PBN output paths
-    os.makedirs("output", exist_ok=True)
-    base     = output_base or os.path.join("output", mini_session_id)
+    # Determine LIN/PBN output paths (caller is responsible for creating the directory)
+    base     = output_base or os.path.join(getattr(args, "out", "output"), mini_session_id)
+    os.makedirs(os.path.dirname(os.path.abspath(base)), exist_ok=True)
     lin_path = base + ".lin"
     pbn_path = base + ".pbn"
+    csv_path = base + ".csv"
 
     # Compute match groups once — shared by CSV, LIN, and PBN builders
     is_team = session.get("type") == "TEAM"
     match_groups = _group_plays_by_match(plays) if is_team else None
 
     # Build CSV rows (caller decides where to write them)
-    csv_rows = build_csv_rows(plays, session, lin_path, match_groups=match_groups)
+    csv_rows = build_csv_rows(plays, session, csv_path, match_groups=match_groups)
+    write_csv(csv_rows, csv_path)
 
     # Write LIN and PBN
-    print("\nWriting LIN/PBN …", file=sys.stderr)
+    # print("\nWriting LIN/PBN …", file=sys.stderr)
     lin_text = build_lin(plays, session, match_groups=match_groups)
     with open(lin_path, "w", encoding="utf-8") as f:
         f.write(lin_text)
-    print(f"  LIN : {lin_path!r}", file=sys.stderr)
+    # print(f"  LIN : {lin_path!r}", file=sys.stderr)
 
     pbn_text = build_pbn(plays, session, match_groups=match_groups)
     with open(pbn_path, "w", encoding="utf-8") as f:
         f.write(pbn_text)
-    print(f"  PBN : {pbn_path!r}", file=sys.stderr)
+    # print(f"  PBN : {pbn_path!r}", file=sys.stderr)
 
     return csv_rows
 
@@ -1140,64 +1165,142 @@ def export_event(args: argparse.Namespace) -> None:
     mini_session_id, session = resolve_mini_session_id(http, args.url)
     print(f"  miniSessionId : {mini_session_id}", file=sys.stderr)
 
-    csv_rows = _export_session(http, mini_session_id, session, args)
+    os.makedirs(args.out, exist_ok=True)
+    out_base = os.path.join(args.out, mini_session_id)
+    csv_rows = _export_session(http, mini_session_id, session, args, output_base=out_base)
     if csv_rows:
-        base     = args.output or os.path.join("output", mini_session_id)
-        csv_path = base + ".csv"
+        csv_path = out_base + ".csv"
         write_csv(csv_rows, csv_path)
         print(f"  CSV : {csv_path!r}  ({len(csv_rows)} rows)", file=sys.stderr)
 
 
 # ---------------------------------------------------------------------------
-# Bulk export — all archived sessions
+# WebSocket / STOMP helpers (for --recent / CLOSED sessions)
 # ---------------------------------------------------------------------------
 
-def export_all(args: argparse.Namespace) -> None:
-    http = make_http()
+WS_URL = "wss://vugraph.lovebridge.com/api/websocket"
 
-    print("Fetching session list …", file=sys.stderr)
-    raw = get_json(http, f"{BASE_URL}/api/archive/miniSessions")
-    all_sessions: list[dict] = [s for s in (raw or []) if s.get("status") == "ARCHIVED"]
-    print(f"  {len(all_sessions)} archived sessions found.", file=sys.stderr)
 
-    if args.limit:
-        all_sessions = all_sessions[: args.limit]
-        print(f"  Limited to first {args.limit}.", file=sys.stderr)
+def _parse_stomp_frame(raw: str) -> tuple[str, dict[str, str], str]:
+    """Parse a STOMP text frame into (command, headers, body)."""
+    raw = raw.rstrip("\x00")
+    if "\n\n" in raw:
+        header_block, body = raw.split("\n\n", 1)
+    else:
+        header_block, body = raw, ""
+    lines   = header_block.split("\n")
+    command = lines[0].strip()
+    headers: dict[str, str] = {}
+    for line in lines[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip()] = v.strip()
+    return command, headers, body
 
-    os.makedirs("output", exist_ok=True)
-    csv_path = args.output or os.path.join("output", "lovebridge_full.csv")
 
+def fetch_closed_sessions() -> list[dict]:
+    """
+    Connect to the vugraph WebSocket STOMP feed, subscribe to /miniSessions,
+    and return every session with status == "CLOSED".
+    """
+    try:
+        import websocket
+    except ImportError:
+        sys.exit("websocket-client is required.  Run: pip install websocket-client")
+
+    print("  Connecting to WebSocket …", file=sys.stderr)
+    ws = websocket.create_connection(WS_URL, timeout=30)
+    try:
+        ws.send("CONNECT\naccept-version:1.0,1.1,1.2\nheart-beat:0,0\n\n\x00")
+
+        def _recv() -> str:
+            data = ws.recv()
+            return data if isinstance(data, str) else bytes(data).decode()
+
+        while True:
+            cmd, _, _ = _parse_stomp_frame(_recv())
+            if cmd == "CONNECTED":
+                break
+            if cmd == "ERROR":
+                sys.exit(f"STOMP error during connect: {cmd!r}")
+
+        ws.send(
+            "SUBSCRIBE\n"
+            "id:sub-0\n"
+            "destination:/miniSessions\n"
+            "\n\x00"
+        )
+
+        while True:
+            cmd, headers, body = _parse_stomp_frame(_recv())
+            if cmd != "MESSAGE":
+                continue
+            data = json.loads(body)
+            # Accept any MESSAGE whose payload is the session list.
+            # The server sends one-shot push after SUBSCRIBE; guard against
+            # the wrong type string causing an infinite loop that ends with
+            # WebSocketConnectionClosedException on the next recv.
+            payload = data.get("payload") if isinstance(data, dict) else data
+            if not isinstance(payload, list):
+                continue
+            closed = [s for s in payload if s.get("status") == "CLOSED"]
+            print(
+                f"  WebSocket payload: {len(payload)} sessions total, "
+                f"{len(closed)} CLOSED.",
+                file=sys.stderr,
+            )
+            return closed
+    finally:
+        try:
+            ws.close()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Bulk export helpers
+# ---------------------------------------------------------------------------
+
+def _bulk_export_sessions(
+    http:     requests.Session,
+    sessions: list[dict],
+    sub_dir:  str,
+    args:     argparse.Namespace,
+) -> tuple[list[dict], int, int, int]:
+    """Export a list of sessions into sub_dir; return (rows, done, skipped, errors)."""
+    os.makedirs(sub_dir, exist_ok=True)
     all_rows: list[dict] = []
     done = skipped = errors = 0
-    total = len(all_sessions)
+    total = len(sessions)
 
-    # Apply --skip-existing filter up-front; remaining sessions go to the pool
-    sessions_to_run: list[tuple[int, dict]] = []
-    for idx, session in enumerate(all_sessions, 1):
+    sessions_to_run: list[tuple[int, dict, str]] = []
+    for idx, session in enumerate(sessions, 1):
         mid = session.get("miniSessionId", "")
         if not mid:
             continue
-        out_base = os.path.join("output", mid)
-        if args.skip_existing and os.path.exists(out_base + ".lin"):
+        out_base = os.path.join(sub_dir, mid)
+        csv_file = out_base + ".csv"
+        if args.skip_existing and os.path.exists(out_base + ".lin") and os.path.exists(csv_file):
             skipped += 1
+            with open(csv_file, newline="", encoding="utf-8") as f:
+                all_rows.extend(csv.DictReader(f))
             print(f"[{idx:>4}/{total}] SKIP  {mid}", file=sys.stderr)
             continue
-        sessions_to_run.append((idx, session))
+        sessions_to_run.append((idx, session, out_base))
 
     session_workers = getattr(args, "session_workers", 1)
 
-    def _run_session(idx_session: tuple[int, dict]) -> tuple[str, list[dict]]:
-        idx, session = idx_session
+    def _run(t: tuple[int, dict, str]) -> tuple[str, list[dict]]:
+        idx, session, out_base = t
         mid = session["miniSessionId"]
-        out_base = os.path.join("output", mid)
-        print(f"\n[{idx:>4}/{total}] {mid}", file=sys.stderr)
+        print(f"[{idx:>4}/{total}] {mid}", file=sys.stderr)
         rows = _export_session(http, mid, session, args, output_base=out_base)
         return mid, rows
 
-    with ThreadPoolExecutor(max_workers=session_workers) as session_pool:
-        futures = {session_pool.submit(_run_session, t): t for t in sessions_to_run}
+    with ThreadPoolExecutor(max_workers=session_workers) as pool:
+        futures = {pool.submit(_run, t): t for t in sessions_to_run}
         for future in as_completed(futures):
-            _, session = futures[future]
+            _, session, _ = futures[future]
             mid = session.get("miniSessionId", "")
             try:
                 _, rows = future.result()
@@ -1207,12 +1310,56 @@ def export_all(args: argparse.Namespace) -> None:
                 errors += 1
                 print(f"  ERROR {mid}: {exc}", file=sys.stderr)
 
+    return all_rows, done, skipped, errors
+
+
+def export_bulk(args: argparse.Namespace) -> None:
+    """Bulk export: archived sessions, closed (recent) sessions, or both."""
+    out_dir     = args.out
+    archive_dir = os.path.join(out_dir, "archive")
+    recent_dir  = os.path.join(out_dir, "recent")
+    csv_path    = os.path.join(out_dir, "lovebridge_full.csv")
+    os.makedirs(out_dir, exist_ok=True)
+
+    http = make_http()
+    all_rows: list[dict] = []
+    total_done = total_skipped = total_errors = 0
+
+    if args.archive:
+        print("Fetching archived sessions …", file=sys.stderr)
+        raw = get_json(http, f"{BASE_URL}/api/archive/miniSessions")
+        archived: list[dict] = [s for s in (raw or []) if s.get("status") == "ARCHIVED"]
+        print(f"  {len(archived)} archived sessions found.", file=sys.stderr)
+        if args.limit:
+            archived = archived[: args.limit]
+            print(f"  Limited to first {args.limit}.", file=sys.stderr)
+        rows, done, skipped, errors = _bulk_export_sessions(http, archived, archive_dir, args)
+        all_rows.extend(rows)
+        total_done    += done
+        total_skipped += skipped
+        total_errors  += errors
+
+    if args.recent:
+        print("\nFetching closed sessions from WebSocket …", file=sys.stderr)
+        try:
+            closed = fetch_closed_sessions()
+        except Exception as exc:
+            print(f"  WARNING: WebSocket fetch failed ({exc}); skipping --recent phase.", file=sys.stderr)
+            closed = []
+        if args.limit:
+            closed = closed[: args.limit]
+            print(f"  Limited to first {args.limit}.", file=sys.stderr)
+        rows, done, skipped, errors = _bulk_export_sessions(http, closed, recent_dir, args)
+        all_rows.extend(rows)
+        total_done    += done
+        total_skipped += skipped
+        total_errors  += errors
+
     print(f"\nWriting combined CSV …", file=sys.stderr)
     write_csv(all_rows, csv_path)
     print(f"  CSV : {csv_path!r}  ({len(all_rows)} rows)", file=sys.stderr)
-
     print(
-        f"\nDone. exported={done}  skipped={skipped}  errors={errors}",
+        f"\nDone. exported={total_done}  skipped={total_skipped}  errors={total_errors}",
         file=sys.stderr,
     )
 
@@ -1226,48 +1373,47 @@ def parse_args() -> argparse.Namespace:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
 
-    # Mutually exclusive: single URL or bulk --all
-    mode = p.add_mutually_exclusive_group(required=True)
-    mode.add_argument(
+    p.add_argument(
         "url",
         nargs="?",
         help=(
             "Session URL (e.g. https://vugraph.lovebridge.com/screen/hkcba_132898_1_1) "
-            "or any replay URL from the same session"
+            "or any replay URL from the same session. "
+            "Mutually exclusive with --archive/--recent."
         ),
     )
-    mode.add_argument(
-        "--all", "-a",
+    p.add_argument(
+        "--archive", "-a",
         action="store_true",
-        help="Export every archived session on the site to output/{miniSessionId}.csv/.lin/.pbn",
+        help="Export all ARCHIVED sessions from the REST API",
     )
-
+    p.add_argument(
+        "--recent",
+        action="store_true",
+        help="Export all CLOSED sessions from the WebSocket feed",
+    )
+    p.add_argument(
+        "--out", "-o",
+        default="output",
+        metavar="DIR",
+        help="Base output directory (default: output). "
+             "Bulk modes write to {DIR}/archive/ and {DIR}/recent/; "
+             "combined CSV to {DIR}/lovebridge_full.csv.",
+    )
     p.add_argument(
         "--limit", "-n",
         type=int, default=0, metavar="N",
-        help="(--all only) Stop after N sessions; 0 = no limit (default: 0)",
+        help="(bulk only) Stop after N sessions per source; 0 = no limit (default: 0)",
     )
     p.add_argument(
         "--skip-existing", "-s",
         action="store_true",
-        help="(--all only) Skip sessions whose .csv already exists in output/",
-    )
-    p.add_argument(
-        "--output", "-o",
-        default=None,
-        metavar="PATH",
-        help="Single-URL: base path for .csv/.lin/.pbn (default: output/{id}). "
-             "--all: path for the combined CSV (default: output/lovebridge_full.csv)",
-    )
-    p.add_argument(
-        "--dry-run", "-r",
-        action="store_true",
-        help="Fetch metadata only; write EventName/MatchName without downloading plays",
+        help="(bulk only) Skip sessions whose .lin already exists in the output subdirectory",
     )
     p.add_argument(
         "--session-workers", "-W",
         type=int, default=1, metavar="N",
-        help="(--all only) Sessions to export concurrently (default: 1). "
+        help="(bulk only) Sessions to export concurrently (default: 1). "
              "Each session still uses --workers internally.",
     )
     p.add_argument(
@@ -1282,17 +1428,18 @@ def parse_args() -> argparse.Namespace:
     )
 
     args = p.parse_args()
-    # url positional is only valid without --all; enforce here for clear error messages
-    if args.all and args.url:
-        p.error("Cannot combine a URL with --all")
-    if not args.all and not args.url:
-        p.error("Provide a session URL or use --all")
+    if args.url and (args.archive or args.recent):
+        p.error("Cannot combine a URL with --archive/--recent")
+    if not args.url and not args.archive and not args.recent:
+        # Default bulk mode: do both
+        args.archive = True
+        args.recent  = True
     return args
 
 
 if __name__ == "__main__":
     _args = parse_args()
-    if _args.all:
-        export_all(_args)
-    else:
+    if _args.url:
         export_event(_args)
+    else:
+        export_bulk(_args)
